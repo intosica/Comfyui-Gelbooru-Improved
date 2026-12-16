@@ -1,6 +1,20 @@
-# ComfyUI-Gelbooru
+# ComfyUI-Gelbooru-Improved
+
+> Fork of [1mckw/Comfyui-Gelbooru](https://github.com/1mckw/Comfyui-Gelbooru) with character/artist tag removal, separate per-site API keys, size limits, prompt reuse and more.
 
 ![screenshot.jpg](screenshot.jpg)
+
+*The Gelbooru (Random) node shown in [Comfy-GNOME](https://github.com/intosica/Comfy-GNOME) (placeholder credentials).*
+
+## What's different from upstream
+
+- **Remove character tags / Remove artist tags toggles** — `remove_character_tags` and `remove_artist_tags` strip those tags from `imgtags`. Works on **both Gelbooru and Rule34**: tag categories are looked up through each site's tag API (post results don't carry them) and cached in `tag_types.json`.
+- **Separate `gelbooru_api` / `rule34_api` fields** — one node serves both sites; switching `site` no longer means retyping credentials.
+- **`max_width` / `max_height`** — slider limits on Random, ID and UrlsToImage. Oversized posts are skipped instead of loaded.
+- **`use_last_prompt`: `Disabled` / `Last Prompt` / `Previous Prompt`** — reuse either of the last two responses.
+- **`use_custom_prompt` + `custom_prompt`** — replace `imgtags` with your own text while keeping the rest of the pipeline.
+- **`change_background` / `change_color`** — add or strip background and color tags.
+- **Robustness** — stale image URLs are refreshed and retried, failed downloads yield a "not available" placeholder, and `UrlsToImage` skips URLs that fail rather than aborting.
 
 A set of custom nodes for ComfyUI that fetch random images from [Gelbooru](https://gelbooru.com/) and [Rule34](https://rule34.xxx/) based on tag filters, post ID, or direct URL.
 
@@ -9,11 +23,11 @@ https://github.com/user-attachments/assets/e07b95f2-61e6-4d52-9d36-7eade996e720
 ## Installation
 
 1. Navigate to your `ComfyUI/custom_nodes` folder
-2. `git clone https://github.com/1mckw/Comfyui-Gelbooru.git`
+2. `git clone https://github.com/Intosica/Comfyui-Gelbooru-Improved.git`
 3. From the ComfyUI root directory, install dependencies:
 
    ```
-   python_embeded\python.exe -m pip install -r custom_nodes\Comfyui-Gelbooru\requirements.txt
+   python_embeded\python.exe -m pip install -r custom_nodes\Comfyui-Gelbooru-Improved\requirements.txt
    ```
 4. Restart ComfyUI
 
@@ -24,7 +38,7 @@ Gelbooru **requires** an API key and user ID to fetch posts.
 1. Go to https://gelbooru.com/index.php?page=account&s=options
 2. Scroll to the bottom of the page
 3. Copy your `api_key` and `user_id`
-4. Enter them in the `api_credentials` field in this format:
+4. Enter them in the `gelbooru_api` field (or `rule34_api` for Rule34, from https://rule34.xxx/index.php?page=account&s=options) in this format:
 
 ```
 api_key=YOUR_API_KEY&user_id=YOUR_USER_ID
@@ -44,6 +58,7 @@ Fetches random image posts from Gelbooru or Rule34 based on your tag filters.
 | `OR_tags` | At least one of these tags must be present (broadens results). Comma-separated. |
 | `AND_tags` | Every one of these tags must be present on the image (narrows results). Comma-separated. |
 | `exclude_tag` | Tags to exclude from search results. Comma-separated. Default: `animated` to skip GIFs/videos. |
+| `use_custom_prompt` | Replace `imgtags` with the `custom_prompt` input. |
 | `remove_tags` | Tags to strip from the output `imgtags`. Comma-separated. Default: `censored, mosaic_censoring, bar_censor`. |
 | `add_good_tags` | Prepend quality tags (`masterpiece, best quality, amazing quality, very aesthetic`) loaded from `good_tags.txt`. `True` by default. |
 | `remove_bad_tags` | Remove known bad tags (watermark, text, censored, signature, etc.) loaded from `bad_tags.txt`. `True` by default. |
@@ -54,11 +69,15 @@ Fetches random image posts from Gelbooru or Rule34 based on your tag filters.
 | `Questionable` | Include Questionable/Sensitive rated posts |
 | `Explicit` | Include Explicit rated posts |
 | `score` | Minimum score threshold. `0` = no filter. |
-| `api_credentials` | Your API key and user ID in format `api_key=xxx&user_id=xxx` |
+| `gelbooru_api` | Gelbooru API key and user ID, format `api_key=xxx&user_id=xxx` |
+| `rule34_api` | Rule34 API key and user ID, same format |
 | `seed` | Seed for deterministic random selection. `0` = truly random. |
 | `count` | Number of posts to fetch per request (max 100). |
-| `use_last_prompt` | Reuse the previous API response without making a new request. Useful for iterating on the same batch. |
+| `max_width` / `max_height` | Skip posts larger than this. `0` = no limit. |
+| `use_last_prompt` | `Disabled`, `Last Prompt` or `Previous Prompt` — reuse a previous API response without a new request. |
 | `return_picture` | Download the first post's image and output it as an IMAGE tensor. |
+| `remove_character_tags` | Strip character tags from `imgtags` (Gelbooru and Rule34). |
+| `remove_artist_tags` | Strip artist tags from `imgtags` (Gelbooru and Rule34). |
 | `extra_text` | (Optional) Generated text from another node. Prepended before all post tags. |
 
 #### AND_tags vs OR_tags
@@ -90,12 +109,13 @@ The API adds rating exclusion parameters based on which toggles you disable.
 The output `imgtags` is processed in this order:
 
 1. **`remove_tags`** — strips user-specified tags from the raw post tags
-2. **`remove_bad_tags`** — filters out known bad tags loaded from `bad_tags.txt`
-3. **`change_background`** — adds or removes background-related tags
-4. **`change_color`** — adds or removes color-related tags
-5. **`convert_underscore`** — replaces `_` with spaces
-6. **`extra_text`** — prepended before the processed post tags
-7. **`add_good_tags`** — prepended at the very beginning from `good_tags.txt`
+2. **`remove_character_tags` / `remove_artist_tags`** — drops tags of those categories
+3. **`remove_bad_tags`** — filters out known bad tags loaded from `bad_tags.txt`
+4. **`change_background`** — adds or removes background-related tags
+5. **`change_color`** — adds or removes color-related tags
+6. **`convert_underscore`** — replaces `_` with spaces
+7. **`extra_text`** — prepended before the processed post tags
+8. **`add_good_tags`** — prepended at the very beginning from `good_tags.txt`
 
 **Config files** (located in the node folder):
 
@@ -129,6 +149,7 @@ Loads images from one or more URLs into an IMAGE tensor.
 
 | Field | Description |
 |---|---|
+| `max_width` / `max_height` | Skip images larger than this. `0` = no limit. |
 | `urls` | Image URLs to load, one per line. Supports `http://`, `data:image/` (base64), and `s3://` URIs. |
 
 ---

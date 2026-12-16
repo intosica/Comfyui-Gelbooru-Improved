@@ -12,6 +12,8 @@ import comfy
 import time
 import urllib.parse
 import random
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from PIL import ImageDraw, ImageFont
 
 
@@ -58,6 +60,37 @@ ADD_BG = ['outdoors', 'indoors']
 BW_BG = ['monochrome', 'greyscale', 'grayscale']
 
 
+TAG_TYPES_PATH = os.path.join(os.path.dirname(__file__), 'tag_types.json')
+TAG_TYPE_IDS = {"artist": 1, "character": 4}
+tag_types = json.load(open(TAG_TYPES_PATH)) if os.path.exists(TAG_TYPES_PATH) else {}
+
+
+def fetch_tag_types(site, tags, api_credentials):
+    # Post JSON has no tag categories, so look them up (type 1 = artist, 4 = character) and cache on disk.
+    known = tag_types.setdefault(site, {})
+    missing = [t for t in dict.fromkeys(tags) if t not in known]
+    if missing:
+        base = "https://gelbooru.com/index.php" if site == "Gelbooru" else "https://api.rule34.xxx/index.php"
+        url = f"{base}?page=dapi&s=tag&q=index&json=1&{api_credentials.lstrip('&')}"
+        try:
+            if site == "Gelbooru":
+                for i in range(0, len(missing), 100):
+                    r = requests.get(f"{url}&names={urllib.parse.quote(' '.join(missing[i:i + 100]))}", timeout=15)
+                    known.update({t["name"]: t["type"] for t in r.json().get("tag", [])})
+            else:
+                # rule34 only resolves one name per request
+                def one(t):
+                    return ET.fromstring(requests.get(f"{url}&name={urllib.parse.quote(t)}", timeout=15).content)
+                with ThreadPoolExecutor(8) as pool:
+                    for root in pool.map(one, missing):
+                        known.update({t.get("name"): int(t.get("type")) for t in root})
+            with open(TAG_TYPES_PATH, 'w') as f:
+                json.dump(tag_types, f)
+        except (requests.RequestException, ValueError, ET.ParseError) as e:
+            print(f"[WARN] {site} tag type lookup failed, tags left unfiltered: {e}")
+    return known
+
+
 def load_bad_tags():
     path = os.path.join(os.path.dirname(__file__), 'bad_tags.txt')
     if os.path.exists(path):
@@ -73,8 +106,7 @@ def load_good_tags():
     return []
 
 
-#urls to image from https://github.com/wmatson/easy-comfy-nodes/blob/main/__init__.py#L140
-def loadImageFromUrl(url):
+def loadImageFromUrl(url, max_width=0, max_height=0):
     if url.startswith("data:image/"):
         i = Image.open(io.BytesIO(base64.b64decode(url.split(",")[1])))
     elif url.startswith("s3://"):
@@ -84,18 +116,38 @@ def loadImageFromUrl(url):
         i = Image.open(io.BytesIO(obj['Body'].read()))
     else:
         time.sleep(0.1)
-        response = requests.get(url, timeout=5)
+        headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://gelbooru.com/"}
+        response = requests.get(url, timeout=10, headers=headers)
         if response.status_code != 200:
-            raise Exception(response.text)
+            raise Exception(f"Failed to fetch {url}: HTTP {response.status_code}")
 
-        i = Image.open(io.BytesIO(response.content))
+        content_type = response.headers.get("content-type", "")
+        if "image" not in content_type:
+            time.sleep(1.0)
+            response = requests.get(url, timeout=10, headers=headers)
+            content_type = response.headers.get("content-type", "")
+            if response.status_code != 200 or "image" not in content_type:
+                raise Exception(
+                    f"URL did not return an image (status={response.status_code}, "
+                    f"content-type={content_type or 'unknown'}): {url}"
+                )
+
+        try:
+            i = Image.open(io.BytesIO(response.content))
+        except Exception as e:
+            raise Exception(f"Could not decode image from {url}: {e}")
 
     i = ImageOps.exif_transpose(i)
+
+    # Enforce size limits: error out if the image exceeds either limit
+    if max_width > 0 and i.width > max_width:
+        raise Exception(f"Image width {i.width} exceeds max_width limit of {max_width}: {url}")
+    if max_height > 0 and i.height > max_height:
+        raise Exception(f"Image height {i.height} exceeds max_height limit of {max_height}: {url}")
 
     if i.mode != "RGBA":
         i = i.convert("RGBA")
 
-    # recreate image to fix weird RGB image
     alpha = i.split()[-1]
     image = Image.new("RGB", i.size, (0, 0, 0))
     image.paste(i, mask=alpha)
@@ -116,16 +168,31 @@ def pil2tensor(image):
 class UrlsToImage:
     @classmethod
     def INPUT_TYPES(s):
-        return {"required": {"urls": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False, "tooltip": "Image URLs to load, one per line (supports http://, data:image/, s3://)"})}}
+        return {"required": {
+            "urls": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False, "tooltip": "Image URLs to load, one per line (supports http://, data:image/, s3://)"}),
+            "max_width": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 64, "display": "slider", "tooltip": "Maximum width (0 = no limit)"}),
+            "max_height": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 64, "display": "slider", "tooltip": "Maximum height (0 = no limit)"})
+        }}
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES=("images",)
     OUTPUT_TOOLTIPS = ("Loaded image tensor(s) from the provided URLs",)
     FUNCTION = "execute"
     CATEGORY = "Gelbooru"
 
-    def execute(self, urls):
-        print(urls.split("\n"))
-        images = [loadImageFromUrl(u)[0] for u in urls.split("\n")]
+    def execute(self, urls, max_width=0, max_height=0):
+        url_list = [u.strip() for u in urls.split("\n") if u.strip()]
+        if not url_list:
+            raise Exception("UrlsToImage: no URLs provided")
+        print(url_list)
+        images = []
+        for u in url_list:
+            try:
+                img, _ = loadImageFromUrl(u, max_width, max_height)
+                images.append(img)
+            except Exception as e:
+                print(f"[WARN] Skipping {u}: {e}")
+        if not images:
+            raise Exception("UrlsToImage: no images loaded (all URLs were skipped or failed)")
         firstImage = images[0]
         restImages = images[1:]
         if len(restImages) == 0:
@@ -203,22 +270,27 @@ class GelbooruRandom:
                 "site":(["Gelbooru", "Rule34"],{"tooltip": "Image board to search: Gelbooru or Rule34"}),
                 "OR_tags": ("STRING", {"default": "", "multiline": True, "tooltip": "At least one of these tags must be present (broadens results). Example: blonde, red_hair finds images with EITHER blonde OR red_hair. Use when you want variants (hair colors, poses, outfits) in one search"}),
                 "AND_tags": ("STRING", {"default": "", "multiline": True, "tooltip": "All of these tags must be present on the image (narrows results). Example: 1girl, smile finds images with BOTH 1girl AND smile"}),
-"exclude_tag": ("STRING", {"default": "animated,", "multiline": True, "tooltip": "Tags to exclude from results (comma-separated)"}),
-"remove_tags": ("STRING", {"default": "censored, mosaic_censoring, bar_censor", "multiline": True, "tooltip": "Tags to remove from the output imgtags (comma-separated). Useful for filtering out unwanted tags from the result"}),
-"add_good_tags": ("BOOLEAN", {"default": True, "tooltip": "Prepend quality tags (masterpiece, best quality, etc.) from good_tags.txt"}),
-"remove_bad_tags": ("BOOLEAN", {"default": True, "tooltip": "Remove known bad tags (watermark, text, censored, etc.) loaded from bad_tags.txt"}),
-"convert_underscore": ("BOOLEAN", {"default": False, "tooltip": "Convert underscores to spaces in tags"}),
-"change_background": (["Don't Change", "Add Background", "Remove Background", "Remove All"], {"default": "Don't Change", "tooltip": "Add or remove background-related tags from the result"}),
-"change_color": (["Don't Change", "Colored", "Limited Palette", "Monochrome"], {"default": "Don't Change", "tooltip": "Add or remove color-related tags from the result"}),
+                "exclude_tag": ("STRING", {"default": "animated,", "multiline": True, "tooltip": "Tags to exclude from results (comma-separated)"}),
+                "remove_tags": ("STRING", {"default": "censored, mosaic_censoring, bar_censor", "multiline": True, "tooltip": "Tags to remove from the output imgtags (comma-separated). Useful for filtering out unwanted tags from the result"}),
+                "add_good_tags": ("BOOLEAN", {"default": True, "tooltip": "Prepend quality tags (masterpiece, best quality, etc.) from good_tags.txt"}),
+                "remove_bad_tags": ("BOOLEAN", {"default": True, "tooltip": "Remove known bad tags (watermark, text, censored, etc.) loaded from bad_tags.txt"}),
+                "convert_underscore": ("BOOLEAN", {"default": False, "tooltip": "Convert underscores to spaces in tags"}),
+                "change_background": (["Don't Change", "Add Background", "Remove Background", "Remove All"], {"default": "Don't Change", "tooltip": "Add or remove background-related tags from the result"}),
+                "change_color": (["Don't Change", "Colored", "Limited Palette", "Monochrome"], {"default": "Don't Change", "tooltip": "Add or remove color-related tags from the result"}),
                 "Safe": ("BOOLEAN", {"default": True, "tooltip": "Include Safe/General rated posts"}),
                 "Questionable": ("BOOLEAN", {"default": True, "tooltip": "Include Questionable/Sensitive rated posts"}),
                 "Explicit": ("BOOLEAN", {"default": True, "tooltip": "Include Explicit rated posts"}),
                 "score": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "tooltip": "Minimum score threshold (0 = no filter)"}),
-                "api_credentials": ("STRING", {"default": "", "tooltip": "API credentials in format: api_key=YOUR_KEY&user_id=YOUR_ID"}),
+                "gelbooru_api": ("STRING", {"default": "", "tooltip": "Gelbooru credentials, used when site = Gelbooru. Format: api_key=YOUR_KEY&user_id=YOUR_ID (bottom of https://gelbooru.com/index.php?page=account&s=options)"}),
+                "rule34_api": ("STRING", {"default": "", "tooltip": "Rule34 credentials, used when site = Rule34. Format: api_key=YOUR_KEY&user_id=YOUR_ID (https://rule34.xxx/index.php?page=account&s=options)"}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
                 "count": ("INT", {"default": 1, "min": 1, "max": 100, "tooltip": "Number of posts to fetch per request (max 100)"}),
+                "max_width": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 64, "display": "slider", "tooltip": "Maximum width to limit received image to (0 = no limit)"}),
+                "max_height": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 64, "display": "slider", "tooltip": "Maximum height to limit received image to (0 = no limit)"}),
                 "use_last_prompt": (["Disabled", "Last Prompt", "Previous Prompt"], {"default": "Disabled", "tooltip": "Disabled: fetch new results. Last Prompt: reuse previous API response. Previous Prompt: reuse the response before last."}),
                 "return_picture": ("BOOLEAN", {"default": False, "tooltip": "Download the first post's image and output as IMAGE tensor"}),
+                "remove_character_tags": ("BOOLEAN", {"default": False, "tooltip": "Strip character tags (e.g. hatsune_miku) from imgtags. Works for Gelbooru and Rule34"}),
+                "remove_artist_tags": ("BOOLEAN", {"default": False, "tooltip": "Strip artist tags from imgtags. Works for Gelbooru and Rule34"}),
             },
             "optional": {
                 "extra_text": ("STRING", {"forceInput": True, "multiline": True, "tooltip": "Generated text from another node, prepended before the final output (connect only, not editable)"}),
@@ -247,7 +319,8 @@ class GelbooruRandom:
             return False
         return time.time()
 
-    def get_value(self, use_custom_prompt=False, site="Gelbooru", OR_tags="", AND_tags="", exclude_tag="", remove_tags="", add_good_tags=True, remove_bad_tags=True, convert_underscore=False, change_background="Don't Change", change_color="Don't Change", Safe=True, Questionable=True, Explicit=True, score=0, api_credentials="", seed=0, count=1, use_last_prompt="Disabled", return_picture=False, extra_text=None, custom_prompt=None):
+    def get_value(self, use_custom_prompt=False, site="Gelbooru", OR_tags="", AND_tags="", exclude_tag="", remove_tags="", add_good_tags=True, remove_bad_tags=True, convert_underscore=False, change_background="Don't Change", change_color="Don't Change", Safe=True, Questionable=True, Explicit=True, score=0, gelbooru_api="", rule34_api="", seed=0, count=1, max_width=0, max_height=0, use_last_prompt="Disabled", return_picture=False, remove_character_tags=False, remove_artist_tags=False, extra_text=None, custom_prompt=None):
+        api_credentials = (rule34_api if site == "Rule34" else gelbooru_api).strip()
         cached = False
         img_url = ""
         if use_last_prompt == "Last Prompt" and self.last_prompt != "":
@@ -270,11 +343,11 @@ class GelbooruRandom:
             user_id = parsed.get('user_id', [''])[0]
             if not api_key and not user_id:
                 raise ValueError(
-                    "API credentials are required.\n"
+                    f"{site} API credentials are required ({'rule34_api' if site == 'Rule34' else 'gelbooru_api'}).\n"
                     "Get your API key at the bottom of:\n"
-                    "https://gelbooru.com/index.php?page=account&s=options"
+                    + ("https://rule34.xxx/index.php?page=account&s=options" if site == "Rule34" else "https://gelbooru.com/index.php?page=account&s=options")
                 )
-            #AND_tags
+            
             AND_tags = AND_tags.rstrip(',').rstrip(' ')
             AND_tags = AND_tags.split(',')
             AND_tags = [item.strip().replace(' ', '_').replace('\\', '') for item in AND_tags]
@@ -283,7 +356,7 @@ class GelbooruRandom:
                 AND_tags = '+'.join(AND_tags)
             else:
                 AND_tags = AND_tags[0] if AND_tags else ''
-            #OR_tags
+            
             OR_tags = OR_tags.rstrip(',').rstrip(' ')
             OR_tags = OR_tags.split(',')
             OR_tags = [item.strip().replace(' ', '_').replace('\\', '') for item in OR_tags]
@@ -342,6 +415,22 @@ class GelbooruRandom:
             else:
                 posts = response.json().get('post', [])
 
+            # Skip posts that exceed the size limit using the API's own width/height
+            # metadata, so oversized images never reach the output URLs at all.
+            if max_width > 0 or max_height > 0:
+                filtered_posts = []
+                for post in posts:
+                    pw = int(post.get("width", 0) or 0)
+                    ph = int(post.get("height", 0) or 0)
+                    if max_width > 0 and pw > max_width:
+                        print(f"[INFO] Skipping post {post.get('id')}: width {pw} exceeds max_width {max_width}")
+                        continue
+                    if max_height > 0 and ph > max_height:
+                        print(f"[INFO] Skipping post {post.get('id')}: height {ph} exceeds max_height {max_height}")
+                        continue
+                    filtered_posts.append(post)
+                posts = filtered_posts
+
             imgtags = '\n'.join(post.get("tags", "").replace(" ", ", ") for post in posts)
             imgurl = '\n'.join(post.get("file_url", "") for post in posts)
             imgid = '\n'.join(str(post.get("id", "")) for post in posts)
@@ -349,7 +438,7 @@ class GelbooruRandom:
             height = '\n'.join(str(post.get("height", 0)) for post in posts)
             source = '\n'.join(post.get("source", "") for post in posts)
 
-            # Shift current to previous before saving new
+            
             if self.last_prompt:
                 self.previous_prompt = self.last_prompt
                 self.previous_file_url = self.file_url
@@ -361,7 +450,7 @@ class GelbooruRandom:
 
         if use_custom_prompt and custom_prompt is not None:
             imgtags = custom_prompt
-            # Don't apply any tag processing when custom_prompt overrides
+            
         else:
             if remove_tags.strip():
                 to_remove = set(t.strip().lower() for t in remove_tags.split(',') if t.strip())
@@ -372,7 +461,11 @@ class GelbooruRandom:
                     cleaned.append(', '.join(tags))
                 imgtags = '\n'.join(cleaned)
 
-            # Remove bad tags from bad_tags.txt
+            if remove_character_tags or remove_artist_tags:
+                drop = {TAG_TYPE_IDS[k] for k, on in (("character", remove_character_tags), ("artist", remove_artist_tags)) if on}
+                types = fetch_tag_types(site, {t.strip() for t in imgtags.replace('\n', ',').split(',') if t.strip()}, api_credentials)
+                imgtags = '\n'.join(', '.join(t for t in line.split(', ') if types.get(t.strip()) not in drop) for line in imgtags.split('\n'))
+
             if remove_bad_tags:
                 bad_tags = load_bad_tags()
                 if bad_tags:
@@ -387,7 +480,7 @@ class GelbooruRandom:
                         cleaned_lines.append(', '.join(tags))
                     imgtags = '\n'.join(cleaned_lines)
 
-            # Change background
+            
             if change_background != "Don't Change":
                 bg_lines = imgtags.split('\n')
                 processed_lines = []
@@ -407,7 +500,7 @@ class GelbooruRandom:
                     processed_lines.append(', '.join(tags))
                 imgtags = '\n'.join(processed_lines)
 
-            # Change color
+            
             if change_color != "Don't Change":
                 color_lines = imgtags.split('\n')
                 processed_lines = []
@@ -422,15 +515,15 @@ class GelbooruRandom:
                     processed_lines.append(', '.join(tags))
                 imgtags = '\n'.join(processed_lines)
 
-            # Convert underscore to spaces
+            
             if convert_underscore:
                 imgtags = imgtags.replace('_', ' ')
 
-            # Prepend extra_text to the final output
+            
             if extra_text:
                 imgtags = extra_text + '\n' + imgtags
 
-            # Prepend good_tags to the very beginning
+            
             if add_good_tags:
                 good_tags = load_good_tags()
                 if good_tags:
@@ -450,6 +543,13 @@ class GelbooruRandom:
                         except Exception:
                             im = None
                         if im is not None:
+                            # Enforce size limits: skip the image if it exceeds either limit
+                            if max_width > 0 and im.width > max_width:
+                                print(f"[WARN] Skipping image, width {im.width} exceeds max_width {max_width}: {url_to_try}")
+                                return None
+                            if max_height > 0 and im.height > max_height:
+                                print(f"[WARN] Skipping image, height {im.height} exceeds max_height {max_height}: {url_to_try}")
+                                return None
                             if im.mode != "RGB":
                                 im = im.convert("RGB")
                             if store:
@@ -466,9 +566,8 @@ class GelbooruRandom:
                     print(f"[INFO] Refreshed cached image URL: {fresh_url}")
                     img = _try_download(fresh_url, store=True)
                     if img is not None:
-                        # Update cache with new file_url
                         old = list(self.last_prompt)
-                        old[1] = fresh_url  # imgurl
+                        old[1] = fresh_url 
                         self.last_prompt = tuple(old)
                         self.file_url = fresh_url
                         self._save_cache()
@@ -548,6 +647,8 @@ class GelbooruID:
         return {
             "required": {
                 "post_id": ("STRING", {"default": "", "tooltip": "Numeric ID of the Gelbooru post to fetch"}),
+                "max_width": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 64, "display": "slider", "tooltip": "Maximum width to limit received image to (0 = no limit)"}),
+                "max_height": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 64, "display": "slider", "tooltip": "Maximum height to limit received image to (0 = no limit)"}),
                 "use_last_prompt": ("BOOLEAN", {"default": False, "tooltip": "Reuse the previous API response without making a new request"}),
                 "return_picture": ("BOOLEAN", {"default": False, "tooltip": "Download the post's image and output as IMAGE tensor"}),
             },
@@ -567,7 +668,7 @@ class GelbooruID:
     FUNCTION = "get_value"
     CATEGORY = "Gelbooru"
   
-    def get_value(self, post_id, use_last_prompt=False, return_picture=False):
+    def get_value(self, post_id, max_width=0, max_height=0, use_last_prompt=False, return_picture=False):
         cached = use_last_prompt and self.last_prompt != ""
         if cached:
             imgtags, imgurl, imgid, width, height, source = self.last_prompt
@@ -578,6 +679,22 @@ class GelbooruID:
             url = "https://gelbooru.com/index.php?page=dapi&s=post&q=index&id="+post_id+"&json=1"
             time.sleep(0.1)
             posts = requests.get(url).json()["post"]
+
+            # Skip posts that exceed the size limit using the API's own width/height
+            # metadata, so an oversized image never reaches the output URL at all.
+            if max_width > 0 or max_height > 0:
+                filtered_posts = []
+                for post in posts:
+                    pw = int(post.get("width", 0) or 0)
+                    ph = int(post.get("height", 0) or 0)
+                    if max_width > 0 and pw > max_width:
+                        print(f"[INFO] Skipping post {post.get('id')}: width {pw} exceeds max_width {max_width}")
+                        continue
+                    if max_height > 0 and ph > max_height:
+                        print(f"[INFO] Skipping post {post.get('id')}: height {ph} exceeds max_height {max_height}")
+                        continue
+                    filtered_posts.append(post)
+                posts = filtered_posts
 
             imgtags = '\n'.join(post.get("tags", "").replace(" ", ", ") for post in posts)
             imgurl = '\n'.join(post.get("file_url", "") for post in posts)
@@ -605,6 +722,13 @@ class GelbooruID:
                         except Exception:
                             im = None
                         if im is not None:
+                            # Enforce size limits: skip the image if it exceeds either limit
+                            if max_width > 0 and im.width > max_width:
+                                print(f"[WARN] Skipping image, width {im.width} exceeds max_width {max_width}: {url_to_try}")
+                                return None
+                            if max_height > 0 and im.height > max_height:
+                                print(f"[WARN] Skipping image, height {im.height} exceeds max_height {max_height}: {url_to_try}")
+                                return None
                             if im.mode != "RGB":
                                 im = im.convert("RGB")
                             if store:
@@ -621,9 +745,8 @@ class GelbooruID:
                     print(f"[INFO] Refreshed cached image URL: {fresh_url}")
                     img = _try_download(fresh_url, store=True)
                     if img is not None:
-                        # Update cache with new file_url
                         old = list(self.last_prompt)
-                        old[1] = fresh_url  # imgurl
+                        old[1] = fresh_url 
                         self.last_prompt = tuple(old)
                         self.file_url = fresh_url
                         self._save_cache()
